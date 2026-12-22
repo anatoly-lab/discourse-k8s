@@ -108,6 +108,30 @@ RUN set -eu; \
     ruby -e 'require "json"; abort("system json #{JSON::VERSION} < locked #{ARGV[0]}") if Gem::Version.new(JSON::VERSION) < Gem::Version.new(ARGV[0])' "$want"
 
 # =============================================================================
+# Raise oauth2 to a release fixed for GHSA-h4fh-g8xf-8255
+# =============================================================================
+# Discourse locks oauth2 2.0.26 (transitive, via omniauth-oauth2 and
+# omniauth-google-oauth2), which is vulnerable to GHSA-h4fh-g8xf-8255 (CRITICAL,
+# CVSS 9.3: OAuth2::Client follows cross-origin redirects and replays the
+# refresh_token in the POST body; fixed in >= 2.1.0, which rejects cross-origin
+# redirects by default) and fails the Trivy gate. 2.1.0 has the same runtime
+# dependencies as 2.0.26 and both dependents allow it (~> 2.0 / < 3).
+#
+# Same mechanism as the sigdump append below: add a lower bound to the Gemfile
+# and let the NON-frozen bundle install fold it into Gemfile.lock (only oauth2
+# moves). require=false keeps load order as upstream; omniauth-oauth2 still
+# requires it. Skipped once Discourse's own lock is already >= the minimum, and
+# the install step asserts the result.
+# =============================================================================
+ARG OAUTH2_MIN=2.1.0
+RUN set -eu; \
+    have="$(grep -oP '^    oauth2 \(\K[^)]+' Gemfile.lock)"; \
+    if ruby -e 'exit Gem::Version.new(ARGV[0]) < Gem::Version.new(ARGV[1])' "$have" "${OAUTH2_MIN}"; then \
+        printf '\n# Security: GHSA-h4fh-g8xf-8255 (oauth2 < 2.1.0)\ngem "oauth2", ">= %s", require: false\n' "${OAUTH2_MIN}" \
+            | sudo -u discourse tee -a Gemfile > /dev/null; \
+    fi
+
+# =============================================================================
 # Diagnostics gem: sigdump
 # =============================================================================
 # Adds sigdump to the bundle for ptrace-free thread-backtrace dumps (the cluster
@@ -181,10 +205,11 @@ INITIALIZER
 # path ./vendor/bundle, --without test development as upstream.
 #
 # The install runs in NON-frozen mode so it can fold the appended sigdump gem
-# into Gemfile.lock (only sigdump is added; every other gem stays at its locked
-# version). We then set deployment=true so the runtime bundle is frozen and
-# reproducible. The env vars override any frozen/deployment from the base
-# image's .bundle/config for this one command only.
+# and the oauth2 lower bound into Gemfile.lock (sigdump is added and oauth2
+# raised; every other gem stays at its locked version). We then set
+# deployment=true so the runtime bundle is frozen and reproducible. The env
+# vars override any frozen/deployment from the base image's .bundle/config for
+# this one command only.
 # =============================================================================
 RUN sudo -u discourse bundle config --local path ./vendor/bundle && \
     sudo -u discourse bundle config --local without "test development" && \
@@ -194,6 +219,8 @@ RUN sudo -u discourse bundle config --local path ./vendor/bundle && \
     find vendor/bundle -name cache -not -path '*/gems/*' -type d -exec rm -rf {} + 2>/dev/null; \
     find vendor/bundle -name tmp -type d -exec rm -rf {} + 2>/dev/null; \
     true
+
+RUN sudo -u discourse bundle exec ruby -e 'v = Gem.loaded_specs.fetch("oauth2").version; abort("bundled oauth2 #{v} < #{ARGV[0]}") if v < Gem::Version.new(ARGV[0])' "${OAUTH2_MIN}"
 
 # =============================================================================
 # Install JavaScript dependencies
